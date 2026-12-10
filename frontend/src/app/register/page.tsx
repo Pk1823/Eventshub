@@ -4,10 +4,11 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 import { Sparkles } from "lucide-react";
+import { GoogleAuthButton } from "@/components/GoogleAuthButton";
 import { useAuth } from "@/lib/auth-context";
 
 export default function RegisterPage() {
-  const { register, user, loading } = useAuth();
+  const { register, loginWithGoogle, user, loading } = useAuth();
   const router = useRouter();
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
@@ -33,6 +34,18 @@ export default function RegisterPage() {
       await register(name, email, password);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Registration failed");
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  async function handleGoogleSignIn() {
+    setError("");
+    setSubmitting(true);
+    try {
+      await loginWithGoogle();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Google sign-in failed");
     } finally {
       setSubmitting(false);
     }
@@ -125,6 +138,12 @@ export default function RegisterPage() {
               {submitting ? "Creating account..." : "Create Account"}
             </button>
           </form>
+
+          <GoogleAuthButton
+            onClick={handleGoogleSignIn}
+            disabled={submitting}
+            label="Continue with Google"
+          />
 
           <p className="mt-6 text-center text-sm text-muted-foreground">
             Already have an account?{" "}

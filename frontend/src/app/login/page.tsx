@@ -4,10 +4,11 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 import { Sparkles } from "lucide-react";
+import { GoogleAuthButton } from "@/components/GoogleAuthButton";
 import { useAuth } from "@/lib/auth-context";
 
 export default function LoginPage() {
-  const { login, user, loading } = useAuth();
+  const { login, loginWithGoogle, user, loading } = useAuth();
   const router = useRouter();
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -26,6 +27,18 @@ export default function LoginPage() {
       await login(email, password);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Login failed");
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  async function handleGoogleSignIn() {
+    setError("");
+    setSubmitting(true);
+    try {
+      await loginWithGoogle();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Google sign-in failed");
     } finally {
       setSubmitting(false);
     }
@@ -103,17 +116,18 @@ export default function LoginPage() {
             </button>
           </form>
 
+          <GoogleAuthButton
+            onClick={handleGoogleSignIn}
+            disabled={submitting}
+            label="Continue with Google"
+          />
+
           <p className="mt-6 text-center text-sm text-muted-foreground">
             Don&apos;t have an account?{" "}
             <Link href="/register" className="font-medium text-accent hover:text-accent-hover">
               Create one
             </Link>
           </p>
-
-          <div className="mt-4 rounded-lg border border-border-subtle bg-background p-3 text-center text-xs text-muted-foreground">
-            Demo: <span className="text-foreground">demo@eventshub.ai</span> /{" "}
-            <span className="text-foreground">demo123</span>
-          </div>
         </div>
       </div>
     </div>

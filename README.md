@@ -54,13 +54,21 @@ The API runs at **http://localhost:5000**.
 
 ```powershell
 cd frontend
+copy .env.example .env.local
 npm install
 npm run dev
 ```
 
 The frontend runs at **http://localhost:3000**.
 
-Optional: set `NEXT_PUBLIC_API_URL` in `frontend/.env.local` (defaults to `http://localhost:5000/api`).
+Configure Firebase Authentication in `frontend/.env.local` (and in Vercel Project Environment Variables for production):
+
+1. Create a Firebase project & Web App in the [Firebase Console](https://console.firebase.google.com/).
+2. Enable **Email/Password** and **Google** under **Authentication → Sign-in method**.
+3. Add your deployed domain (e.g., `eventshub-pi.vercel.app`) under **Authentication → Settings → Authorized domains**.
+4. Copy the Firebase config values into `NEXT_PUBLIC_FIREBASE_*` in `frontend/.env.local` / Vercel.
+
+Optional: set `NEXT_PUBLIC_API_URL` in `frontend/.env.local` if you also host the Express backend (otherwise the frontend falls back to local browser storage + sample catalog).
 
 ## Demo Account
 

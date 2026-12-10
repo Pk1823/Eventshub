@@ -21,8 +21,18 @@ import {
   mockUserEvents,
 } from "./mock-data";
 
-const API_BASE =
-  process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:5000/api";
+const CONFIGURED_API_URL = process.env.NEXT_PUBLIC_API_URL?.trim();
+const API_BASE = CONFIGURED_API_URL || "http://localhost:5000/api";
+const LOCAL_USER_EVENTS_KEY = "eventshub_local_user_events";
+
+function shouldTryBackend(): boolean {
+  if (CONFIGURED_API_URL) return true;
+  if (typeof window !== "undefined") {
+    const host = window.location.hostname;
+    return host === "localhost" || host === "127.0.0.1";
+  }
+  return false;
+}
 
 let authToken: string | null = null;
 
@@ -381,6 +391,10 @@ export async function getEvents(filters?: {
   type?: string;
   domain?: string;
 }): Promise<Event[]> {
+  if (!shouldTryBackend()) {
+    return filterMockEvents(filters);
+  }
+
   const params = new URLSearchParams();
   if (filters?.platform) params.set("platform", filters.platform);
   if (filters?.type) params.set("type", filters.type);
@@ -406,6 +420,9 @@ export async function getEvents(filters?: {
 }
 
 export async function getEventById(id: string): Promise<Event | null> {
+  if (!shouldTryBackend()) {
+    return mockEvents.find((e) => e.id === id) ?? null;
+  }
   try {
     const data = await fetchWithAuth<Record<string, unknown>>(`/events/${id}`);
     return normalizeEvent(data);
@@ -415,6 +432,9 @@ export async function getEventById(id: string): Promise<Event | null> {
 }
 
 export async function getParticipantsCount(id: string): Promise<number> {
+  if (!shouldTryBackend()) {
+    return 250;
+  }
   try {
     const data = await fetchWithAuth<{ count: number }>(
       `/events/${id}/participants-count`,
@@ -425,11 +445,100 @@ export async function getParticipantsCount(id: string): Promise<number> {
   }
 }
 
+// --- Local User Events Fallback (when no remote backend is configured) ---
+
+const STAGE_ORDER: LifecycleStage[] = [
+  "registration",
+  "team",
+  "idea",
+  "ppt",
+  "prototype",
+  "final",
+  "results",
+  "certificate",
+];
+
+function readLocalUserEvents(): UserEvent[] {
+  if (typeof window === "undefined") return mockUserEvents;
+  const raw = localStorage.getItem(LOCAL_USER_EVENTS_KEY);
+  if (!raw) {
+    localStorage.setItem(LOCAL_USER_EVENTS_KEY, JSON.stringify(mockUserEvents));
+    return mockUserEvents;
+  }
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as UserEvent[]) : mockUserEvents;
+  } catch {
+    return mockUserEvents;
+  }
+}
+
+function writeLocalUserEvents(events: UserEvent[]): void {
+  if (typeof window !== "undefined") {
+    localStorage.setItem(LOCAL_USER_EVENTS_KEY, JSON.stringify(events));
+  }
+}
+
+function buildLocalDashboardSummary(): DashboardSummary {
+  const userEvents = readLocalUserEvents();
+  const now = Date.now();
+  const deadlines: Deadline[] = userEvents
+    .map((ue) => ({
+      id: `dl-${ue.id}`,
+      eventId: ue.event.id,
+      eventTitle: ue.event.title,
+      label: "Registration / Submission Deadline",
+      dueDate: ue.event.registrationDeadline,
+      urgent:
+        new Date(ue.event.registrationDeadline).getTime() - now <
+        2 * 24 * 60 * 60 * 1000,
+    }))
+    .filter((d) => new Date(d.dueDate).getTime() >= now)
+    .sort(
+      (a, b) => new Date(a.dueDate).getTime() - new Date(b.dueDate).getTime(),
+    );
+
+  const platformMap = new Map<
+    string,
+    { platform: string; eventCount: number; activeCount: number }
+  >();
+  let completedEvents = 0;
+  let activeEvents = 0;
+
+  for (const ue of userEvents) {
+    const isCompleted = ue.stages.certificate.completed;
+    if (isCompleted) {
+      completedEvents += 1;
+    } else {
+      activeEvents += 1;
+    }
+    const existing = platformMap.get(ue.event.platform) ?? {
+      platform: ue.event.platform,
+      eventCount: 0,
+      activeCount: 0,
+    };
+    existing.eventCount += 1;
+    if (!isCompleted) existing.activeCount += 1;
+    platformMap.set(ue.event.platform, existing);
+  }
+
+  return {
+    activeEvents,
+    upcomingDeadlines: deadlines.length,
+    completedEvents,
+    teamMembers: mockTeam.members.length,
+    unreadNotifications: mockNotifications.filter((n) => !n.read).length,
+    deadlines,
+    platforms: Array.from(platformMap.values()),
+  };
+}
+
 // --- User Events ---
 
 export async function getUserEvents(): Promise<UserEvent[]> {
   const token = resolveAuthToken();
   if (!token) return [];
+  if (!shouldTryBackend()) return readLocalUserEvents();
 
   try {
     const data = await fetchWithAuth<unknown[]>("/user-events", {}, true);
@@ -439,23 +548,80 @@ export async function getUserEvents(): Promise<UserEvent[]> {
       .map((item) => normalizeUserEvent(item as Record<string, unknown>))
       .filter((ue): ue is UserEvent => ue !== null);
   } catch {
-    return [];
+    return readLocalUserEvents();
   }
 }
 
 export async function trackEvent(eventId: string): Promise<UserEvent> {
-  const data = await fetchWithAuth<Record<string, unknown>>(
-    "/user-events/track",
-    { method: "POST", body: JSON.stringify({ eventId }) },
-    true,
-  );
-  const normalized = normalizeUserEvent(data);
-  if (!normalized) throw createApiError("Failed to track event");
-  return normalized;
+  const trackLocally = (): UserEvent => {
+    const existing = readLocalUserEvents();
+    const already = existing.find((ue) => ue.eventId === eventId);
+    if (already) return already;
+
+    const event = mockEvents.find((e) => e.id === eventId);
+    if (!event) throw createApiError("Event not found", 404);
+
+    const nowIso = new Date().toISOString();
+    const created: UserEvent = {
+      id: `ue-${Date.now()}`,
+      eventId: event.id,
+      event,
+      joinedAt: nowIso,
+      currentStage: "team",
+      stages: {
+        registration: { completed: true, completedAt: nowIso },
+        team: { completed: false },
+        idea: { completed: false },
+        ppt: { completed: false },
+        prototype: { completed: false },
+        final: { completed: false },
+        results: { completed: false },
+        certificate: { completed: false },
+      },
+    };
+    writeLocalUserEvents([created, ...existing]);
+    return created;
+  };
+
+  if (!shouldTryBackend()) {
+    return trackLocally();
+  }
+
+  try {
+    const data = await fetchWithAuth<Record<string, unknown>>(
+      "/user-events/track",
+      { method: "POST", body: JSON.stringify({ eventId }) },
+      true,
+    );
+    const normalized = normalizeUserEvent(data);
+    if (!normalized) throw createApiError("Failed to track event");
+    return normalized;
+  } catch (err) {
+    if (err instanceof TypeError) return trackLocally();
+    throw err;
+  }
 }
 
 export async function untrackEvent(userEventId: string): Promise<void> {
-  await fetchWithAuth(`/user-events/${userEventId}`, { method: "DELETE" }, true);
+  const untrackLocally = () => {
+    const filtered = readLocalUserEvents().filter((ue) => ue.id !== userEventId);
+    writeLocalUserEvents(filtered);
+  };
+
+  if (!shouldTryBackend()) {
+    untrackLocally();
+    return;
+  }
+
+  try {
+    await fetchWithAuth(`/user-events/${userEventId}`, { method: "DELETE" }, true);
+  } catch (err) {
+    if (err instanceof TypeError) {
+      untrackLocally();
+      return;
+    }
+    throw err;
+  }
 }
 
 export async function updateStage(
@@ -463,18 +629,54 @@ export async function updateStage(
   stage: LifecycleStage,
   status: "pending" | "in_progress" | "completed" | "skipped" = "completed",
 ): Promise<UserEvent> {
-  const backendStage = FRONTEND_TO_BACKEND_STAGE[stage];
-  const data = await fetchWithAuth<Record<string, unknown>>(
-    `/user-events/${userEventId}/stage`,
-    {
-      method: "PATCH",
-      body: JSON.stringify({ stage: backendStage, status }),
-    },
-    true,
-  );
-  const normalized = normalizeUserEvent(data);
-  if (!normalized) throw createApiError("Failed to update stage");
-  return normalized;
+  const updateLocally = (): UserEvent => {
+    const events = readLocalUserEvents();
+    const idx = events.findIndex((ue) => ue.id === userEventId);
+    if (idx === -1) throw createApiError("Tracked event not found", 404);
+
+    const target = events[idx];
+    const completed = status === "completed" || status === "skipped";
+    const nextStages: UserEvent["stages"] = {
+      ...target.stages,
+      [stage]: {
+        completed,
+        completedAt: completed ? new Date().toISOString() : undefined,
+      },
+    };
+    const nextStage =
+      STAGE_ORDER.find((s) => !nextStages[s].completed) ?? "certificate";
+    const updated: UserEvent = {
+      ...target,
+      stages: nextStages,
+      currentStage: nextStage,
+    };
+    const nextList = [...events];
+    nextList[idx] = updated;
+    writeLocalUserEvents(nextList);
+    return updated;
+  };
+
+  if (!shouldTryBackend()) {
+    return updateLocally();
+  }
+
+  try {
+    const backendStage = FRONTEND_TO_BACKEND_STAGE[stage];
+    const data = await fetchWithAuth<Record<string, unknown>>(
+      `/user-events/${userEventId}/stage`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({ stage: backendStage, status }),
+      },
+      true,
+    );
+    const normalized = normalizeUserEvent(data);
+    if (!normalized) throw createApiError("Failed to update stage");
+    return normalized;
+  } catch (err) {
+    if (err instanceof TypeError) return updateLocally();
+    throw err;
+  }
 }
 
 // --- Dashboard ---
@@ -484,20 +686,13 @@ export interface DashboardSummary extends DashboardStats {
   platforms: TrackedPlatform[];
 }
 
-const EMPTY_DASHBOARD: DashboardSummary = {
-  activeEvents: 0,
-  upcomingDeadlines: 0,
-  completedEvents: 0,
-  teamMembers: 0,
-  unreadNotifications: 0,
-  deadlines: [],
-  platforms: [],
-};
-
 export async function getDashboardSummary(): Promise<DashboardSummary> {
   const token = resolveAuthToken();
   if (!token) {
     return { ...mockStats, deadlines: mockDeadlines, platforms: [] };
+  }
+  if (!shouldTryBackend()) {
+    return buildLocalDashboardSummary();
   }
 
   try {
@@ -535,7 +730,7 @@ export async function getDashboardSummary(): Promise<DashboardSummary> {
       platforms,
     };
   } catch {
-    return EMPTY_DASHBOARD;
+    return buildLocalDashboardSummary();
   }
 }
 
@@ -556,21 +751,22 @@ export async function getDeadlines(): Promise<Deadline[]> {
 
 export async function getNotifications(): Promise<Notification[]> {
   const token = resolveAuthToken();
-  if (!token) return mockNotifications;
+  if (!token || !shouldTryBackend()) return mockNotifications;
 
   try {
     const data = await fetchWithAuth<unknown[]>("/notifications", {}, true);
-    if (!Array.isArray(data)) return [];
+    if (!Array.isArray(data)) return mockNotifications;
 
     return data.map((n) =>
       normalizeNotification(n as Record<string, unknown>),
     );
   } catch {
-    return [];
+    return mockNotifications;
   }
 }
 
 export async function getTeam(): Promise<Team> {
+  if (!shouldTryBackend()) return mockTeam;
   const data = await fetchApi<unknown>("/teams", mockTeam);
   if (data && typeof data === "object" && "members" in data) {
     return data as Team;
@@ -580,6 +776,7 @@ export async function getTeam(): Promise<Team> {
 }
 
 export async function getPortfolio(): Promise<PortfolioItem[]> {
+  if (!shouldTryBackend()) return mockPortfolio;
   const data = await fetchApi<unknown>("/portfolio", mockPortfolio);
   const arr = extractArray<PortfolioItem>(data);
   return arr?.length ? arr : mockPortfolio;
@@ -622,7 +819,7 @@ function normalizeIntegrations(data: unknown): Integration[] {
 
 export async function getIntegrations(): Promise<Integration[]> {
   const token = resolveAuthToken();
-  if (!token) return mockIntegrations;
+  if (!token || !shouldTryBackend()) return mockIntegrations;
 
   try {
     const data = await fetchWithAuth<unknown>("/integrations/status", {}, true);
